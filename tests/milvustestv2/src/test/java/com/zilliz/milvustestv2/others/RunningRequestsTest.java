@@ -50,6 +50,7 @@ import io.milvus.v2.service.vector.request.data.BaseVector;
 import io.milvus.v2.service.vector.request.data.FloatVec;
 import io.milvus.v2.service.vector.response.SearchResp;
 import org.testng.Assert;
+import org.testng.annotations.AfterClass;
 import org.testng.annotations.AfterMethod;
 import org.testng.annotations.BeforeMethod;
 import org.testng.annotations.Test;
@@ -93,6 +94,39 @@ public class RunningRequestsTest {
     private long nodeId;
     private long peerId;
     private Set<Long> proxyIds;
+
+    // Scope data to this TestNG instance. Users, grants and RPCs remain per invocation.
+    private final String sharedCollection = "running_requests_" + UUID.randomUUID().toString().replace("-", "");
+    private boolean ownsCollection;
+    private List<BaseVector> sharedVectors;
+
+    private List<BaseVector> sharedWorkload() {
+        if (!ownsCollection) {
+            createCollection(client, sharedCollection);
+            ownsCollection = true;
+            sharedVectors = Collections.unmodifiableList(prepareWorkload(client, sharedCollection));
+        }
+        Assert.assertNotNull(sharedVectors, "Shared workload setup did not complete");
+        ListRunningRequestsResp active = list(sharedCollection);
+        assertListAnswered(active.getNodeResults());
+        Assert.assertTrue(active.getRequests().isEmpty(), "Previous invocation still has active requests");
+        return sharedVectors;
+    }
+
+    @AfterClass(alwaysRun = true)
+    public void dropSharedWorkload() {
+        if (!ownsCollection) {
+            return;
+        }
+        MilvusClientV2 admin = connectTo(System.getProperty("uri"), System.getProperty("token", "root:Milvus"));
+        try {
+            admin.dropCollection(DropCollectionReq.builder().collectionName(sharedCollection).build());
+            ownsCollection = false;
+            sharedVectors = null;
+        } finally {
+            admin.close();
+        }
+    }
 
     @BeforeMethod(alwaysRun = true)
     public void connect() {
@@ -301,14 +335,8 @@ public class RunningRequestsTest {
         String unknown = "999999-unknown-" + suffix;
         boolean self = privileges.contains("SELF");
         boolean revoke = privileges.contains("REVOKE");
-        String collection = "rr_permissions_" + suffix;
-        createCollection(client, collection);
-        try (AutoCloseable dropCollection = () -> client.dropCollection(
-                DropCollectionReq.builder().collectionName(collection).build())) {
-            List<BaseVector> vectors = prepareWorkload(client, collection);
-            exercisePermissions(privileges, canList, canCancel, role, user, password, owner, unknown,
-                    self, revoke, collection, vectors);
-        }
+        exercisePermissions(privileges, canList, canCancel, role, user, password, owner, unknown,
+                self, revoke, sharedCollection, sharedWorkload());
     }
 
     private void exercisePermissions(List<String> privileges, boolean canList, boolean canCancel,
@@ -532,135 +560,130 @@ public class RunningRequestsTest {
     public void cancelBatchAcrossProxiesAndImmediatelyUnregister(String kind) throws Exception {
         final int nq = NQ;
         final int topK = 10;
-        String collection = "running_requests_" + UUID.randomUUID().toString().replace("-", "");
+        String collection = sharedCollection;
+        List<BaseVector> vectors = sharedWorkload();
         String reason = "java-cross-proxy-" + UUID.randomUUID() + String.join("",
                 Collections.nCopies(1024, "取消原因")) + "-end";
-        createCollection(client, collection);
-        // Register cleanup only after creation. If the test fails, preserve that error.
-        try (AutoCloseable dropCollection = () -> client.dropCollection(
-                DropCollectionReq.builder().collectionName(collection).build())) {
-            ExecutorService executor = Executors.newFixedThreadPool(3);
-            Future<Object> target = null;
-            Future<Object> peerTarget = null;
-            Future<Object> controlTarget = null;
-            try {
-                List<BaseVector> vectors = prepareWorkload(client, collection);
-                Object baseline = execute(peerClient, kind, collection, vectors, "id >= -2", topK);
-                target = executor.submit(() -> execute(client, kind, collection, vectors, "id >= 0", topK));
-                peerTarget = executor.submit(() -> execute(peerClient, kind, collection, vectors, "id >= -1", topK));
-                controlTarget = executor.submit(() -> execute(peerClient, kind, collection, vectors, "id >= -2", topK));
-                String controlId = null;
-                Map<Long, RunningRequestInfo> running = Collections.emptyMap();
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
-                while (System.nanoTime() < deadline) {
-                    ListRunningRequestsResp listed = list(collection);
-                    assertListAnswered(listed.getNodeResults());
-                    if (listed.getRequests().size() == 3) {
-                        List<RunningRequestInfo> controls = listed.getRequests().stream()
-                                .filter(row -> row.getExpr().startsWith("id >= -2")).collect(Collectors.toList());
-                        Assert.assertEquals(controls.size(), 1, "Expected exactly one control request");
-                        controlId = controls.get(0).getRequestId();
-                        running = listed.getRequests().stream()
-                                .filter(row -> !row.getExpr().startsWith("id >= -2"))
-                                .collect(Collectors.toMap(RunningRequestInfo::getProxyId, Function.identity()));
-                        break;
-                    }
-                    Assert.assertFalse(target.isDone() || peerTarget.isDone() || controlTarget.isDone(),
-                            "A request finished before List captured target and control");
-                    Thread.sleep(10);
+        ExecutorService executor = Executors.newFixedThreadPool(3);
+        Future<Object> target = null;
+        Future<Object> peerTarget = null;
+        Future<Object> controlTarget = null;
+        try {
+            Object baseline = execute(peerClient, kind, collection, vectors, "id >= -2", topK);
+            target = executor.submit(() -> execute(client, kind, collection, vectors, "id >= 0", topK));
+            peerTarget = executor.submit(() -> execute(peerClient, kind, collection, vectors, "id >= -1", topK));
+            controlTarget = executor.submit(() -> execute(peerClient, kind, collection, vectors, "id >= -2", topK));
+            String controlId = null;
+            Map<Long, RunningRequestInfo> running = Collections.emptyMap();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+            while (System.nanoTime() < deadline) {
+                ListRunningRequestsResp listed = list(collection);
+                assertListAnswered(listed.getNodeResults());
+                if (listed.getRequests().size() == 3) {
+                    List<RunningRequestInfo> controls = listed.getRequests().stream()
+                            .filter(row -> row.getExpr().startsWith("id >= -2")).collect(Collectors.toList());
+                    Assert.assertEquals(controls.size(), 1, "Expected exactly one control request");
+                    controlId = controls.get(0).getRequestId();
+                    running = listed.getRequests().stream()
+                            .filter(row -> !row.getExpr().startsWith("id >= -2"))
+                            .collect(Collectors.toMap(RunningRequestInfo::getProxyId, Function.identity()));
+                    break;
                 }
-                Assert.assertEquals(running.keySet(), proxyIds, "Expected a Search on each Proxy");
-                for (RunningRequestInfo request : running.values()) {
-                    Assert.assertEquals(request.getType(), kind);
-                    Assert.assertEquals(request.getCollectionName(), collection);
-                    Assert.assertEquals(request.getDatabaseName(), "default");
-                    if (!"Query".equals(kind)) {
-                        Assert.assertEquals(request.getNq().longValue(), "HybridSearch".equals(kind) ? 2L * nq : nq);
-                        Assert.assertEquals(request.getTopK().longValue(), (long) topK);
-                    }
-                    Assert.assertTrue(request.getCancellable());
-                    Assert.assertFalse(request.getRequestId().isEmpty());
-                }
-                List<String> ids = Arrays.asList(running.get(nodeId).getRequestId(),
-                        running.get(peerId).getRequestId());
-                Assert.assertNotEquals(ids.get(0), ids.get(1));
-                String missing = "999999-unknown-" + UUID.randomUUID();
-                Assert.assertNotNull(controlId, "List did not capture control");
-                for (ListRunningRequestsReq filter : Arrays.asList(
-                        ListRunningRequestsReq.builder().collectionName(collection).build(),
-                        ListRunningRequestsReq.builder().databaseName("default")
-                                .user(System.getProperty("token", "root:Milvus").split(":", 2)[0])
-                                .minElapsedMs(0L).build())) {
-                    ListRunningRequestsResp filtered = peerClient.listRunningRequests(filter);
-                    assertListAnswered(filtered.getNodeResults());
-                    Set<String> visible = filtered.getRequests().stream()
-                            .map(RunningRequestInfo::getRequestId).collect(Collectors.toSet());
-                    Assert.assertTrue(visible.containsAll(ids), "Positive List filter lost a target");
-                }
-                for (long elapsed : new long[]{-1L, 1_000_000_000L, Long.MAX_VALUE}) {
-                    ListRunningRequestsResp filtered = peerClient.listRunningRequests(
-                            ListRunningRequestsReq.builder().collectionName(collection).minElapsedMs(elapsed).build());
-                    assertListAnswered(filtered.getNodeResults());
-                    Set<String> visible = filtered.getRequests().stream().map(RunningRequestInfo::getRequestId)
-                            .collect(Collectors.toSet());
-                    for (String id : ids) {
-                        Assert.assertEquals(visible.contains(id), elapsed < 0, "Unexpected elapsed filter result");
-                    }
-                }
-                ListRunningRequestsResp absent = list("absent_" + UUID.randomUUID());
-                assertListAnswered(absent.getNodeResults());
-                Assert.assertTrue(absent.getRequests().isEmpty());
                 Assert.assertFalse(target.isDone() || peerTarget.isDone() || controlTarget.isDone(),
-                        "A request finished before Cancel");
-                CancelRequestsResp canceled = peerClient.cancelRequests(CancelRequestsReq.builder()
-                        .requestIds(Arrays.asList(ids.get(0), ids.get(1), ids.get(0), missing)).reason(reason).build());
-                assertListAnswered(canceled.getNodeResults());
-                Map<String, List<RunningRequestInfo>> snapshots = canceled.getCanceled().stream()
-                        .collect(Collectors.groupingBy(RunningRequestInfo::getRequestId));
-                Assert.assertEquals(snapshots.keySet(), new HashSet<>(ids));
-                for (int i = 0; i < ids.size(); i++) {
-                    long expectedOwner = i == 0 ? nodeId : peerId;
-                    List<RunningRequestInfo> records = snapshots.get(ids.get(i));
-                    Assert.assertTrue(records.stream().allMatch(row -> row.getProxyId() == expectedOwner),
-                            "Cancel returned the wrong owner");
-                    Assert.assertEquals(records.stream().filter(row -> "Running".equals(row.getState())
-                            || "Queued".equals(row.getState())).count(), 1L, "Expected one live cancellation");
-                    Assert.assertTrue(records.stream().allMatch(row -> Arrays.asList("Queued", "Running", "Canceling")
-                            .contains(row.getState())), "Unexpected cancellation state");
-                }
-                Assert.assertEquals(Collections.frequency(canceled.getNotFound(), missing), 1);
-                Assert.assertTrue(canceled.getNotFound().stream().allMatch(
-                        id -> missing.equals(id) || ids.get(0).equals(id)));
-                Assert.assertTrue(canceled.getUndetermined().isEmpty());
-                assertCanceledAndUnregistered(target, reason, collection, ids.get(0));
-                assertCanceledAndUnregistered(peerTarget, reason, collection, ids.get(1));
-                CancelRequestsResp repeated = client.cancelRequests(
-                        CancelRequestsReq.builder().requestIds(ids).build());
-                assertListAnswered(repeated.getNodeResults());
-                Assert.assertEquals(new HashSet<>(repeated.getNotFound()), new HashSet<>(ids));
-                Assert.assertEquals(repeated.getNotFound().size(), ids.size());
-                Assert.assertTrue(repeated.getCanceled().isEmpty());
-                Assert.assertTrue(repeated.getUndetermined().isEmpty());
-                Assert.assertEquals(controlTarget.get(120, TimeUnit.SECONDS), baseline,
-                        "Cancel changed the concurrent control result");
-                String completedControl = controlId;
-                ListRunningRequestsResp finalList = list(collection);
-                assertListAnswered(finalList.getNodeResults());
-                Assert.assertTrue(finalList.getRequests().stream().noneMatch(
-                        row -> completedControl.equals(row.getRequestId()) || ids.contains(row.getRequestId())));
-            } finally {
-                if (target != null && !target.isDone()) {
-                    target.cancel(true);
-                }
-                if (peerTarget != null && !peerTarget.isDone()) {
-                    peerTarget.cancel(true);
-                }
-                if (controlTarget != null && !controlTarget.isDone()) {
-                    controlTarget.cancel(true);
-                }
-                executor.shutdownNow();
-                executor.awaitTermination(120, TimeUnit.SECONDS);
+                        "A request finished before List captured target and control");
+                Thread.sleep(10);
             }
+            Assert.assertEquals(running.keySet(), proxyIds, "Expected a Search on each Proxy");
+            for (RunningRequestInfo request : running.values()) {
+                Assert.assertEquals(request.getType(), kind);
+                Assert.assertEquals(request.getCollectionName(), collection);
+                Assert.assertEquals(request.getDatabaseName(), "default");
+                if (!"Query".equals(kind)) {
+                    Assert.assertEquals(request.getNq().longValue(), "HybridSearch".equals(kind) ? 2L * nq : nq);
+                    Assert.assertEquals(request.getTopK().longValue(), (long) topK);
+                }
+                Assert.assertTrue(request.getCancellable());
+                Assert.assertFalse(request.getRequestId().isEmpty());
+            }
+            List<String> ids = Arrays.asList(running.get(nodeId).getRequestId(),
+                    running.get(peerId).getRequestId());
+            Assert.assertNotEquals(ids.get(0), ids.get(1));
+            String missing = "999999-unknown-" + UUID.randomUUID();
+            Assert.assertNotNull(controlId, "List did not capture control");
+            for (ListRunningRequestsReq filter : Arrays.asList(
+                    ListRunningRequestsReq.builder().collectionName(collection).build(),
+                    ListRunningRequestsReq.builder().databaseName("default")
+                            .user(System.getProperty("token", "root:Milvus").split(":", 2)[0])
+                            .minElapsedMs(0L).build())) {
+                ListRunningRequestsResp filtered = peerClient.listRunningRequests(filter);
+                assertListAnswered(filtered.getNodeResults());
+                Set<String> visible = filtered.getRequests().stream()
+                        .map(RunningRequestInfo::getRequestId).collect(Collectors.toSet());
+                Assert.assertTrue(visible.containsAll(ids), "Positive List filter lost a target");
+            }
+            for (long elapsed : new long[]{-1L, 1_000_000_000L, Long.MAX_VALUE}) {
+                ListRunningRequestsResp filtered = peerClient.listRunningRequests(
+                        ListRunningRequestsReq.builder().collectionName(collection).minElapsedMs(elapsed).build());
+                assertListAnswered(filtered.getNodeResults());
+                Set<String> visible = filtered.getRequests().stream().map(RunningRequestInfo::getRequestId)
+                        .collect(Collectors.toSet());
+                for (String id : ids) {
+                    Assert.assertEquals(visible.contains(id), elapsed < 0, "Unexpected elapsed filter result");
+                }
+            }
+            ListRunningRequestsResp absent = list("absent_" + UUID.randomUUID());
+            assertListAnswered(absent.getNodeResults());
+            Assert.assertTrue(absent.getRequests().isEmpty());
+            Assert.assertFalse(target.isDone() || peerTarget.isDone() || controlTarget.isDone(),
+                    "A request finished before Cancel");
+            CancelRequestsResp canceled = peerClient.cancelRequests(CancelRequestsReq.builder()
+                    .requestIds(Arrays.asList(ids.get(0), ids.get(1), ids.get(0), missing)).reason(reason).build());
+            assertListAnswered(canceled.getNodeResults());
+            Map<String, List<RunningRequestInfo>> snapshots = canceled.getCanceled().stream()
+                    .collect(Collectors.groupingBy(RunningRequestInfo::getRequestId));
+            Assert.assertEquals(snapshots.keySet(), new HashSet<>(ids));
+            for (int i = 0; i < ids.size(); i++) {
+                long expectedOwner = i == 0 ? nodeId : peerId;
+                List<RunningRequestInfo> records = snapshots.get(ids.get(i));
+                Assert.assertTrue(records.stream().allMatch(row -> row.getProxyId() == expectedOwner),
+                        "Cancel returned the wrong owner");
+                Assert.assertEquals(records.stream().filter(row -> "Running".equals(row.getState())
+                        || "Queued".equals(row.getState())).count(), 1L, "Expected one live cancellation");
+                Assert.assertTrue(records.stream().allMatch(row -> Arrays.asList("Queued", "Running", "Canceling")
+                        .contains(row.getState())), "Unexpected cancellation state");
+            }
+            Assert.assertEquals(Collections.frequency(canceled.getNotFound(), missing), 1);
+            Assert.assertTrue(canceled.getNotFound().stream().allMatch(
+                    id -> missing.equals(id) || ids.get(0).equals(id)));
+            Assert.assertTrue(canceled.getUndetermined().isEmpty());
+            assertCanceledAndUnregistered(target, reason, collection, ids.get(0));
+            assertCanceledAndUnregistered(peerTarget, reason, collection, ids.get(1));
+            CancelRequestsResp repeated = client.cancelRequests(
+                    CancelRequestsReq.builder().requestIds(ids).build());
+            assertListAnswered(repeated.getNodeResults());
+            Assert.assertEquals(new HashSet<>(repeated.getNotFound()), new HashSet<>(ids));
+            Assert.assertEquals(repeated.getNotFound().size(), ids.size());
+            Assert.assertTrue(repeated.getCanceled().isEmpty());
+            Assert.assertTrue(repeated.getUndetermined().isEmpty());
+            Assert.assertEquals(controlTarget.get(120, TimeUnit.SECONDS), baseline,
+                    "Cancel changed the concurrent control result");
+            String completedControl = controlId;
+            ListRunningRequestsResp finalList = list(collection);
+            assertListAnswered(finalList.getNodeResults());
+            Assert.assertTrue(finalList.getRequests().stream().noneMatch(
+                    row -> completedControl.equals(row.getRequestId()) || ids.contains(row.getRequestId())));
+        } finally {
+            if (target != null && !target.isDone()) {
+                target.cancel(true);
+            }
+            if (peerTarget != null && !peerTarget.isDone()) {
+                peerTarget.cancel(true);
+            }
+            if (controlTarget != null && !controlTarget.isDone()) {
+                controlTarget.cancel(true);
+            }
+            executor.shutdownNow();
+            executor.awaitTermination(120, TimeUnit.SECONDS);
         }
     }
 
@@ -668,7 +691,8 @@ public class RunningRequestsTest {
     public void databaseFilterSeparatesLiveSearchesOnSameNamedCollections() throws Exception {
         String suffix = UUID.randomUUID().toString().replace("-", "");
         String database = "rr_db_" + suffix;
-        String collection = "rr_collection_" + suffix;
+        String collection = sharedCollection;
+        List<BaseVector> vectors = sharedWorkload();
         String token = System.getProperty("token", "root:Milvus");
         client.createDatabase(CreateDatabaseReq.builder().databaseName(database).build());
         try (AutoCloseable dropDatabase = () -> client.dropDatabase(
@@ -679,13 +703,8 @@ public class RunningRequestsTest {
                 createCollection(otherDatabase, collection);
                 try (AutoCloseable dropOther = () -> otherDatabase.dropCollection(
                         DropCollectionReq.builder().collectionName(collection).build())) {
-                    createCollection(client, collection);
-                    try (AutoCloseable dropDefault = () -> client.dropCollection(
-                            DropCollectionReq.builder().collectionName(collection).build())) {
-                        List<BaseVector> vectors = prepareWorkload(client, collection);
-                        prepareWorkload(otherDatabase, collection);
-                        checkDatabaseIsolation(otherDatabase, database, collection, vectors);
-                    }
+                    prepareWorkload(otherDatabase, collection);
+                    checkDatabaseIsolation(otherDatabase, database, collection, vectors);
                 }
             }
         }
